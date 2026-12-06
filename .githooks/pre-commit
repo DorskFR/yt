@@ -1,0 +1,4 @@
+#!/bin/sh
+set -e
+git diff --cached --name-only --diff-filter=ACMR | grep -q '\.rs$' || exit 0
+cargo fmt --all --check
