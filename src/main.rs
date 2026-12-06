@@ -1,3 +1,5 @@
+mod markdown;
+
 use anstyle::{AnsiColor, Style};
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -1249,6 +1251,16 @@ fn prio_style(s: &str) -> Style {
 
 const UNASSIGNED: &str = "-";
 
+/// Markdown is rendered only when stdout gets colour: `--agent`, `NO_COLOR`
+/// and pipes keep the raw source.
+fn render_text(text: &str) -> String {
+    if anstream::AutoStream::choice(&std::io::stdout()) == anstream::ColorChoice::Never {
+        text.to_string()
+    } else {
+        markdown::render(text)
+    }
+}
+
 /// Style set for the human-readable output. `plain()` is what `--agent` and the
 /// render tests use; `rich()` drives an interactive terminal.
 struct Theme {
@@ -2084,7 +2096,7 @@ fn print_comments(c: &Client, id: &str) -> Result<()> {
             cm["author"]["login"].as_str().unwrap_or("?"),
             cm["id"].as_str().unwrap_or("?"),
             visibility_marker(&cm["visibility"]),
-            cm["text"].as_str().unwrap_or("").trim_end()
+            render_text(cm["text"].as_str().unwrap_or("").trim_end())
         );
     }
     Ok(())
@@ -2585,8 +2597,8 @@ fn run() -> Result<()> {
                 anstream::println!("{}", ls_line(i, c, &widths, &theme));
                 if full {
                     if let Some(d) = i["description"].as_str().filter(|d| !d.is_empty()) {
-                        for line in d.trim_end().lines() {
-                            println!("  {line}");
+                        for line in render_text(d.trim_end()).lines() {
+                            anstream::println!("  {line}");
                         }
                         println!();
                     }
@@ -2643,7 +2655,7 @@ fn run() -> Result<()> {
                 c.web_url(i["idReadable"].as_str().unwrap_or(&id))
             );
             if let Some(d) = i["description"].as_str().filter(|d| !d.is_empty()) {
-                println!("\n{}", d.trim_end());
+                anstream::println!("\n{}", render_text(d.trim_end()));
             }
             let links = fetch_links(&c, i["idReadable"].as_str().unwrap_or(&id), LINK_FIELDS)?;
             let links: Vec<Value> = links.into_iter().map(display_safe).collect();
