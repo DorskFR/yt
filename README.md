@@ -2,7 +2,7 @@
 
 # yt
 
-YouTrack CLI for coding agents: one line per issue on reads, only the ID on writes.
+CLI for coding agents: one line per issue on reads, only the ID on writes.
 
 [![release](https://img.shields.io/github/v/release/DorskFR/yt)](https://github.com/DorskFR/yt/releases/latest)
 [![CI](https://github.com/DorskFR/yt/actions/workflows/ci.yml/badge.svg)](https://github.com/DorskFR/yt/actions/workflows/ci.yml)
