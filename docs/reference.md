@@ -78,6 +78,8 @@ yt completions SHELL      print a completion script (bash|zsh|fish|powershell|el
 
 On a terminal, text output is coloured: bold cyan issue ids, green or yellow states (dim once resolved), red priorities for critical and major, dim for minor, a magenta assignee, blue tags, dimmed metadata keys in `issue show`. `issue ls` pads the id, state, priority and assignee columns so summaries line up. clap help and errors are coloured too.
 
+Issue descriptions (`issue show`, `issue ls --full`) and comments are rendered as markdown when colour is on: headings, bold, italic, strikethrough, inline and fenced code, lists and task boxes, quotes, tables, links and images. When colour is off (`--agent`, `NO_COLOR`, a pipe) the raw markdown is printed unchanged.
+
 Output goes through [`anstream`](https://docs.rs/anstream): colour is off when stdout or stderr is not a TTY, and `NO_COLOR`, `CLICOLOR` and `CLICOLOR_FORCE` are honoured.
 
 `--agent` (or `YT_AGENT=1`; the flag wins) forces colour off regardless of TTY and suppresses the `update available:` notice, as with `YT_NO_UPDATE_CHECK=1`. Line formats are unchanged, so the same greps work either way. It is the switch a harness sets once for a whole session.

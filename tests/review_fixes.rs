@@ -45,6 +45,21 @@ fn route(method: &str, path: &str, body: &Value) -> (u16, String) {
                 "text": "hello\u{1b}[2K\u{1b}[1Aworld",
             }])),
         ),
+        ("GET", "/api/issues/DEMO-3") => (
+            200,
+            j(json!({
+                "idReadable": "DEMO-3",
+                "summary": "md",
+                "description": "## Plan\n- **bold** step\n```\nraw *code*\n```",
+                "customFields": [],
+            })),
+        ),
+        ("GET", "/api/issues/DEMO-3/comments") => (
+            200,
+            j(
+                json!([{"id": "4-2", "author": {"login": "a"}, "created": 0, "text": "use `yt` _now_"}]),
+            ),
+        ),
         ("GET", "/api/issues/DEMO-1/attachments") => (
             200,
             j(json!([
@@ -149,6 +164,24 @@ fn yt(m: &Mock, args: &[&str]) -> Output {
         .env("YOUTRACK_URL", &m.url)
         .env("YOUTRACK_API_TOKEN", "t")
         .env("YT_NO_UPDATE_CHECK", "1")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .output()
+        .expect("run yt")
+}
+
+fn yt_env(m: &Mock, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let home = std::env::temp_dir().join("yt-review-test-home");
+    Command::new(env!("CARGO_BIN_EXE_yt"))
+        .args(args)
+        .env("YOUTRACK_URL", &m.url)
+        .env("YOUTRACK_API_TOKEN", "t")
+        .env("YT_NO_UPDATE_CHECK", "1")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("YT_AGENT")
+        .envs(env.iter().copied())
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &home)
         .output()
@@ -375,4 +408,59 @@ fn server_auth_reads_the_token_from_stdin_and_warns_on_argv() {
     assert!(!o.status.success());
     assert!(stderr(&o).contains("no token"), "{}", stderr(&o));
     std::fs::remove_dir_all(&home).unwrap();
+}
+
+const SHOW_MD: &[&str] = &["read", "issue", "show", "DEMO-3", "-c"];
+
+#[test]
+fn markdown_is_rendered_when_colour_is_on() {
+    let m = mock();
+    let o = yt_env(&m, SHOW_MD, &[("CLICOLOR_FORCE", "1")]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains('\u{1b}'), "{out:?}");
+    assert!(
+        !out.contains("## Plan") && !out.contains("**bold**"),
+        "{out:?}"
+    );
+    assert!(
+        !out.contains("```") && out.contains("raw *code*"),
+        "{out:?}"
+    );
+    assert!(!out.contains("`yt`") && !out.contains("_now_"), "{out:?}");
+
+    let o = yt_env(
+        &m,
+        &["read", "issue", "show", "DEMO-1", "-c"],
+        &[("CLICOLOR_FORCE", "1")],
+    );
+    let out = stdout(&o);
+    assert!(out.contains("desc \\x1b]52;c;aGk=\\x07 end"), "{out:?}");
+    assert!(out.contains("hello\\x1b[2K\\x1b[1Aworld"), "{out:?}");
+}
+
+#[test]
+fn markdown_stays_raw_when_colour_is_off() {
+    let m = mock();
+    for (args, env) in [
+        (
+            [&["--agent"][..], SHOW_MD].concat(),
+            vec![("CLICOLOR_FORCE", "1")],
+        ),
+        (
+            SHOW_MD.to_vec(),
+            vec![("CLICOLOR_FORCE", "1"), ("NO_COLOR", "1")],
+        ),
+        (SHOW_MD.to_vec(), vec![]),
+    ] {
+        let o = yt_env(&m, &args, &env);
+        assert!(o.status.success(), "{}", stderr(&o));
+        let out = stdout(&o);
+        assert!(!out.contains('\u{1b}'), "{env:?} {out:?}");
+        assert!(
+            out.contains("## Plan\n- **bold** step\n```\nraw *code*\n```"),
+            "{out}"
+        );
+        assert!(out.contains("use `yt` _now_"), "{out}");
+    }
 }
