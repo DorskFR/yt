@@ -78,7 +78,7 @@ yt completions SHELL      print a completion script (bash|zsh|fish|powershell|el
 
 On a terminal, text output is coloured: bold cyan issue ids, green or yellow states (dim once resolved), red priorities for critical and major, dim for minor, a magenta assignee, blue tags, dimmed metadata keys in `issue show`. `issue ls` pads the id, state, priority and assignee columns so summaries line up. clap help and errors are coloured too.
 
-Issue descriptions (`issue show`, `issue ls --full`) and comments are rendered as markdown when colour is on: headings, bold, italic, strikethrough, inline and fenced code, lists and task boxes, quotes, tables, links and images. When colour is off (`--agent`, `NO_COLOR`, a pipe) the raw markdown is printed unchanged.
+Issue descriptions (`issue show`, `issue ls --full`) and comments are rendered as markdown when colour is on: headings, bold, italic, strikethrough, inline and fenced code, lists and task boxes, quotes, tables (drawn as aligned grids that honour column alignment), links and images. When colour is off (`--agent`, `NO_COLOR`, a pipe) the raw markdown is printed unchanged.
 
 Output goes through [`anstream`](https://docs.rs/anstream): colour is off when stdout or stderr is not a TTY, and `NO_COLOR`, `CLICOLOR` and `CLICOLOR_FORCE` are honoured.
 
