@@ -62,15 +62,18 @@ mod imp {
 
     pub fn client_tls(name: &str) -> Result<(ureq::tls::ClientCert, Arc<CryptoProvider>)> {
         let identity = find_identity(name)?;
-        let cert = identity
+        let certificate = identity
             .certificate()
-            .with_context(|| format!("reading the certificate of keychain identity '{name}'"))?
-            .to_der();
+            .with_context(|| format!("reading the certificate of keychain identity '{name}'"))?;
+        let cert = certificate.to_der();
         let key = identity
             .private_key()
             .with_context(|| format!("reading the key of keychain identity '{name}'"))?;
-        let public = key
+        // A login-keychain private key often cannot derive its public key; the
+        // certificate's copy always exports.
+        let public = certificate
             .public_key()
+            .ok()
             .and_then(|k| k.external_representation())
             .with_context(|| format!("reading the public key of keychain identity '{name}'"))?;
         let kind = classify(public.bytes()).with_context(|| {
