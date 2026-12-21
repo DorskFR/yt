@@ -34,6 +34,8 @@ For a server behind a gateway that requires a TLS client certificate, add `clien
 
 `YT_CLIENT_CERT` and `YT_CLIENT_KEY` override them, each on its own; they also apply with `YOUTRACK_URL`/`YOUTRACK_API_TOKEN`. The certificate file may hold a chain; the key file's first private key is used (PKCS#8, PKCS#1 or SEC1). Both must be set or neither. The certificate is only sent to a server that asks for one, so servers without mTLS are unaffected. `yt write server auth` keeps the paths of an existing entry.
 
+On macOS, `client_identity` uses an identity from the Keychain instead of files: the label `security find-identity` prints (for example `"client_identity": "mbp1"`), or `YT_CLIENT_IDENTITY`. The private key stays in the Keychain, which signs the handshake; the first use may ask to allow `yt` to use the key ("Always Allow" keeps it quiet). It cannot be combined with `client_cert`/`client_key`. RSA, EC P-256 and P-384 keys are supported.
+
 Server certificates are checked against the platform roots; on Linux, `SSL_CERT_FILE` or `SSL_CERT_DIR` point at a private CA. If the server asks for a certificate and none is configured, the error ends with a hint naming these settings.
 
 ## Resolution order
@@ -48,6 +50,7 @@ Server certificates are checked against the platform roots; on Linux, `SSL_CERT_
 |---|---|
 | `YOUTRACK_URL`, `YOUTRACK_API_TOKEN` | Server and token; used only as a pair |
 | `YT_CLIENT_CERT`, `YT_CLIENT_KEY` | PEM client certificate and key paths; override the server's `client_cert`/`client_key` |
+| `YT_CLIENT_IDENTITY` | macOS Keychain identity label; overrides the server's `client_identity` |
 | `YT_AGENT=1` | Same as `--agent` |
 | `YT_MUTE_NOTIFICATIONS=1` | Same as `--silent` |
 | `YT_NO_UPDATE_CHECK=1` | Disable the update notice |

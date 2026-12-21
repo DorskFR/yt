@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", test))]
+mod keychain;
 mod markdown;
 
 use anstyle::{AnsiColor, Style};
@@ -438,15 +440,17 @@ fn config_path() -> std::path::PathBuf {
         .join("yt/config.json")
 }
 
-/// Paths to a PEM client certificate chain and its private key.
+/// A server's client certificate: PEM chain and key paths, or the label of a
+/// macOS Keychain identity.
 #[derive(Default, Clone, Debug, PartialEq)]
 struct CertPaths {
     cert: Option<String>,
     key: Option<String>,
+    identity: Option<String>,
 }
 
 /// On-disk config: {"default": "<name>", "servers": {"<name>": {"url","token",
-/// "client_cert"?, "client_key"?}}}.
+/// "client_cert"?, "client_key"?, "client_identity"?}}}.
 /// Transparently migrates the legacy {"url","token"} single-server shape.
 #[derive(Default)]
 struct Config {
@@ -483,6 +487,7 @@ impl Config {
                     let paths = CertPaths {
                         cert: v["client_cert"].as_str().map(String::from),
                         key: v["client_key"].as_str().map(String::from),
+                        identity: v["client_identity"].as_str().map(String::from),
                     };
                     if paths != CertPaths::default() {
                         certs.insert(name.clone(), paths);
@@ -538,6 +543,9 @@ impl Config {
                     }
                     if let Some(k) = &p.key {
                         v["client_key"] = json!(k);
+                    }
+                    if let Some(i) = &p.identity {
+                        v["client_identity"] = json!(i);
                     }
                 }
                 (name.clone(), v)
@@ -621,6 +629,50 @@ fn client_cert_paths(
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum ClientAuth {
+    Files(String, String),
+    Keychain(String),
+}
+
+/// The client certificate to present: PEM files or a Keychain identity, each
+/// env var winning over the server's config entry. Setting both kinds is an
+/// error. Pure.
+fn client_auth(
+    env_cert: Option<String>,
+    env_key: Option<String>,
+    env_identity: Option<String>,
+    cfg: Option<&CertPaths>,
+) -> Result<Option<ClientAuth>> {
+    let identity = env_identity
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg.and_then(|p| p.identity.clone()));
+    match (identity, client_cert_paths(env_cert, env_key, cfg)?) {
+        (Some(_), Some(_)) => bail!(
+            "both a keychain identity and certificate files are set: keep client_identity (YT_CLIENT_IDENTITY) or client_cert and client_key (YT_CLIENT_CERT, YT_CLIENT_KEY), not both"
+        ),
+        (Some(i), None) => Ok(Some(ClientAuth::Keychain(i))),
+        (None, Some((c, k))) => Ok(Some(ClientAuth::Files(c, k))),
+        (None, None) => Ok(None),
+    }
+}
+
+type ClientTls = (
+    Option<ureq::tls::ClientCert>,
+    Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,
+);
+
+#[cfg(target_os = "macos")]
+fn keychain_tls(name: &str) -> Result<ClientTls> {
+    let (cert, provider) = keychain::client_tls(name)?;
+    Ok((Some(cert), Some(provider)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_tls(name: &str) -> Result<ClientTls> {
+    bail!("client_identity '{name}' needs the macOS Keychain: on this system set client_cert and client_key instead")
+}
+
 /// Load a PEM certificate chain and the first PEM private key into a client
 /// identity, naming the offending file on any failure.
 fn load_client_cert(cert_path: &str, key_path: &str) -> Result<ureq::tls::ClientCert> {
@@ -658,7 +710,7 @@ fn load_client_cert(cert_path: &str, key_path: &str) -> Result<ureq::tls::Client
 /// certificate. Pure.
 fn tls_hint(err: &str) -> Option<&'static str> {
     if err.contains("CertificateRequired") || err.contains("certificate required") {
-        Some("hint: the server requires a TLS client certificate: set client_cert and client_key for this server in config.json, or YT_CLIENT_CERT and YT_CLIENT_KEY")
+        Some("hint: the server requires a TLS client certificate: set client_cert and client_key (or client_identity, a macOS Keychain identity) for this server in config.json, or YT_CLIENT_CERT and YT_CLIENT_KEY (YT_CLIENT_IDENTITY)")
     } else if [
         "BadCertificate",
         "UnknownCA",
@@ -706,7 +758,17 @@ fn transport_error(e: ureq::Error) -> anyhow::Error {
     }
 }
 
-fn http_agent(client_cert: Option<ureq::tls::ClientCert>) -> ureq::Agent {
+fn http_agent(
+    client_cert: Option<ureq::tls::ClientCert>,
+    provider: Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,
+) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .client_cert(client_cert);
+    let tls = match provider {
+        Some(p) => tls.unversioned_rustls_crypto_provider(p),
+        None => tls,
+    };
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .proxy(None)
@@ -716,12 +778,7 @@ fn http_agent(client_cert: Option<ureq::tls::ClientCert>) -> ureq::Agent {
         .timeout_send_body(Some(API_TIMEOUT))
         .timeout_recv_response(Some(API_TIMEOUT))
         .timeout_recv_body(Some(API_TIMEOUT))
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .client_cert(client_cert)
-                .build(),
-        )
+        .tls_config(tls.build())
         .build()
         .new_agent()
 }
@@ -798,28 +855,25 @@ impl Client {
                 (u.clone(), t.clone(), cfg.certs.get(&name).cloned())
             }
         };
-        let client_cert = match client_cert_paths(
+        let (client_cert, provider) = match client_auth(
             std::env::var("YT_CLIENT_CERT").ok(),
             std::env::var("YT_CLIENT_KEY").ok(),
+            std::env::var("YT_CLIENT_IDENTITY").ok(),
             cfg_certs.as_ref(),
         )? {
-            Some((c, k)) => Some(load_client_cert(&c, &k)?),
-            None => None,
+            Some(ClientAuth::Files(c, k)) => (Some(load_client_cert(&c, &k)?), None),
+            Some(ClientAuth::Keychain(name)) => keychain_tls(&name)?,
+            None => (None, None),
         };
-        Ok(Self::new(url, token, silent, client_cert))
+        Ok(Self::new(url, token, silent, (client_cert, provider)))
     }
 
-    fn new(
-        url: String,
-        token: String,
-        silent: bool,
-        client_cert: Option<ureq::tls::ClientCert>,
-    ) -> Self {
+    fn new(url: String, token: String, silent: bool, (client_cert, provider): ClientTls) -> Self {
         Self {
             base: normalize_base(&url),
             token,
             silent,
-            agent: http_agent(client_cert),
+            agent: http_agent(client_cert, provider),
         }
     }
 
@@ -2269,7 +2323,7 @@ fn newest_semver_tag(releases: &Value) -> Option<(String, String)> {
 /// Time-boxed; any failure is an error the caller can swallow.
 fn fetch_latest_release() -> Result<(String, String)> {
     let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=20");
-    let res = http_agent(None)
+    let res = http_agent(None, None)
         .get(&url)
         .header("User-Agent", format!("yt/{}", env!("CARGO_PKG_VERSION")))
         .header("Accept", "application/vnd.github+json")
@@ -2349,7 +2403,7 @@ fn self_update(force: bool) -> Result<()> {
     let ua = format!("yt/{current}");
 
     // Fetch the checksums file and find the line for our asset.
-    let agent = http_agent(None);
+    let agent = http_agent(None, None);
     let sums = agent
         .get(format!("{base}/SHA256SUMS"))
         .header("User-Agent", &ua)
@@ -4489,7 +4543,12 @@ mod tests {
     }
 
     fn test_client(silent: bool) -> Client {
-        Client::new("https://yt.example.com".into(), "t".into(), silent, None)
+        Client::new(
+            "https://yt.example.com".into(),
+            "t".into(),
+            silent,
+            (None, None),
+        )
     }
 
     fn has_mute(params: &[(&str, &str)]) -> bool {
@@ -4525,7 +4584,7 @@ mod tests {
 
     #[test]
     fn http_agent_keeps_v2_behaviour() {
-        let cfg = http_agent(None).config().clone();
+        let cfg = http_agent(None, None).config().clone();
         assert!(!cfg.http_status_as_error());
         assert!(cfg.proxy().is_none());
         assert_eq!(cfg.max_redirects(), 5);
@@ -4537,7 +4596,7 @@ mod tests {
 
     #[test]
     fn http_agent_bounds_stalled_responses() {
-        let t = http_agent(None).config().timeouts();
+        let t = http_agent(None, None).config().timeouts();
         assert_eq!(t.recv_response, Some(API_TIMEOUT));
         assert_eq!(t.recv_body, Some(API_TIMEOUT));
         assert_eq!(t.send_body, Some(API_TIMEOUT));
@@ -4945,7 +5004,65 @@ mod tests {
         CertPaths {
             cert: cert.map(String::from),
             key: key.map(String::from),
+            identity: None,
         }
+    }
+
+    fn identity(name: &str) -> CertPaths {
+        CertPaths {
+            identity: Some(name.into()),
+            ..CertPaths::default()
+        }
+    }
+
+    #[test]
+    fn client_auth_picks_files_or_keychain() {
+        let files = paths(Some("/c.pem"), Some("/k.pem"));
+        assert_eq!(
+            client_auth(None, None, None, Some(&files)).unwrap(),
+            Some(ClientAuth::Files("/c.pem".into(), "/k.pem".into()))
+        );
+        assert_eq!(
+            client_auth(None, None, None, Some(&identity("mbp1"))).unwrap(),
+            Some(ClientAuth::Keychain("mbp1".into()))
+        );
+        assert_eq!(client_auth(None, None, None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn client_auth_env_identity_wins_and_empty_is_unset() {
+        assert_eq!(
+            client_auth(None, None, Some("env-id".into()), Some(&identity("cfg-id"))).unwrap(),
+            Some(ClientAuth::Keychain("env-id".into()))
+        );
+        assert_eq!(
+            client_auth(None, None, Some(String::new()), Some(&identity("cfg-id"))).unwrap(),
+            Some(ClientAuth::Keychain("cfg-id".into()))
+        );
+    }
+
+    #[test]
+    fn client_auth_rejects_identity_with_files() {
+        let e = client_auth(
+            Some("/c".into()),
+            Some("/k".into()),
+            None,
+            Some(&identity("mbp1")),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("not both"), "{e}");
+        let both = CertPaths {
+            identity: Some("mbp1".into()),
+            ..paths(Some("/c"), Some("/k"))
+        };
+        assert!(client_auth(None, None, None, Some(&both)).is_err());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn keychain_identity_is_macos_only() {
+        let e = keychain_tls("mbp1").unwrap_err().to_string();
+        assert!(e.contains("macOS Keychain"), "{e}");
     }
 
     #[test]
@@ -4999,7 +5116,8 @@ mod tests {
             "servers": {
                 "home": {"url": "https://h", "token": "t",
                          "client_cert": "/c.pem", "client_key": "/k.pem"},
-                "work": {"url": "https://w", "token": "u"}
+                "work": {"url": "https://w", "token": "u"},
+                "mac": {"url": "https://m", "token": "v", "client_identity": "mbp1"}
             }
         }));
         assert_eq!(
@@ -5007,6 +5125,7 @@ mod tests {
             Some(&paths(Some("/c.pem"), Some("/k.pem")))
         );
         assert!(!cfg.certs.contains_key("work"));
+        assert_eq!(cfg.certs.get("mac"), Some(&identity("mbp1")));
         let d = scratch_dir("cfg-certs");
         let path = d.join("yt/config.json");
         cfg.save_to(&path).unwrap();
@@ -5095,14 +5214,14 @@ mod tests {
 
     #[test]
     fn http_agent_carries_client_cert() {
-        assert!(http_agent(None)
+        assert!(http_agent(None, None)
             .config()
             .tls_config()
             .client_cert()
             .is_none());
         let (d, c, k) = pem_files("pem-agent", FAKE_CERT, FAKE_KEY);
         let cc = load_client_cert(&c, &k).unwrap();
-        let a = http_agent(Some(cc));
+        let a = http_agent(Some(cc), None);
         assert!(a.config().tls_config().client_cert().is_some());
         let _ = std::fs::remove_dir_all(&d);
     }
