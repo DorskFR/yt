@@ -1,4 +1,2 @@
 #!/bin/sh
-set -e
-cargo clippy --all-targets -- -D warnings
-cargo test
+exec $(command -v gate-once && echo --pushed --) .githooks/gate
