@@ -36,8 +36,8 @@ yt read api PATH [--fields F] [--query K=V]... [--top N] [--skip N] [--all]   ra
 ```
 yt write issue new PROJECT "SUMMARY" [-d DESC|-d -] [-f "Priority Critical"]...  prints new ID only
 yt write issue edit ID [-s "SUMMARY"] [-d DESC|-d -]   edit summary/description; prints ID
-yt write issue comment ID [TEXT] [--public|--group G...|--user U...]   add comment (stdin if TEXT omitted); prints the new comment id
-yt write issue comment-edit ID COMMENT_ID [TEXT]   replace a comment's text (stdin if TEXT omitted)
+yt write issue comment ID [TEXT] [--public|--group G...|--user U...]   add comment (stdin if TEXT omitted or -); prints the new comment id
+yt write issue comment-edit ID COMMENT_ID [TEXT]   replace a comment's text (stdin if TEXT omitted or -)
 yt write issue comment-delete ID COMMENT_ID [--permanent]   delete a comment (trash; --permanent erases it)
 yt write issue comment-visibility ID COMMENT_ID (--public|--group G...|--user U...)   change a comment's visibility; prints the result
 yt write issue link ID "PHRASE" TARGET      link two issues, e.g. yt write issue link YT-1 "relates to" YT-2
@@ -53,6 +53,8 @@ yt write server auth URL [TOKEN|-] [NAME]   save credentials (NAME defaults to "
 yt write server default NAME                set the default server
 yt write update [--force]                   self-update to the latest release
 ```
+
+`-` reads stdin wherever a text is taken: summary, description, comment, `cmd -m` and `project edit --description`. Empty stdin is an error and nothing is written. To clear a description, pass an empty argument: `-d ""`.
 
 ## Global flags
 
@@ -84,6 +86,10 @@ Output goes through [`anstream`](https://docs.rs/anstream): colour is off when s
 
 `--agent` (or `YT_AGENT=1`; the flag wins) forces colour off regardless of TTY and suppresses the `update available:` notice, as with `YT_NO_UPDATE_CHECK=1`. Line formats are unchanged, so the same greps work either way. It is the switch a harness sets once for a whole session.
 
+## Dates
+
+The created and updated dates of issues and comments are days in the machine's time zone (`TZ` overrides it). Date custom fields are printed as the UTC day YouTrack stores. `--json` keeps the exact time in epoch milliseconds.
+
 ## Silent writes
 
 `--silent` (or `YT_MUTE_NOTIFICATIONS=1`; the flag wins) sends `muteUpdateNotifications=true` on `yt write issue …` calls so watchers are not emailed. The server honours it only when the token's user has the *Apply Commands Silently* permission.
@@ -102,7 +108,7 @@ Summaries, descriptions, comments, names and other server-supplied text are prin
 
 - Comment ids are the values in parentheses in `yt read issue comments` output (e.g. `4-123`).
 - `comment` and `comment-visibility` accept `--public`, or any mix of `--group NAME` and `--user LOGIN` (both repeatable). Without them, `comment` uses the default visibility.
-- `comment-edit ID COMMENT_ID [TEXT]` replaces the text, reading stdin when `TEXT` is omitted.
+- `comment-edit ID COMMENT_ID [TEXT]` replaces the text, reading stdin when `TEXT` is omitted or `-`.
 - `comment-delete ID COMMENT_ID` moves the comment to the trash, as the web UI does; an ordinary token may do this. Trashed comments disappear from `yt read issue comments` and carry `"deleted": true` under `--json`.
 - `--permanent` also erases the comment. It needs the *Delete Comment permanently* permission; without it the comment is still trashed and the command exits non-zero.
 
