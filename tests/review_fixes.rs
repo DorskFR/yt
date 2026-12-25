@@ -14,6 +14,8 @@ struct Mock {
 }
 
 const ESC_SUMMARY: &str = "safe\u{1b}[2K\u{1b}[1Aevil";
+/// 2026-12-24 23:00 UTC, the 25th in Japan.
+const LATE_UTC: i64 = 1_798_153_200_000;
 
 fn route(method: &str, path: &str, body: &Value) -> (u16, String) {
     let j = |v: Value| v.to_string();
@@ -60,6 +62,20 @@ fn route(method: &str, path: &str, body: &Value) -> (u16, String) {
                 json!([{"id": "4-2", "author": {"login": "a"}, "created": 0, "text": "use `yt` _now_"}]),
             ),
         ),
+        ("GET", "/api/issues/DEMO-4") => (
+            200,
+            j(json!({
+                "idReadable": "DEMO-4",
+                "summary": "dates",
+                "created": LATE_UTC,
+                "updated": LATE_UTC,
+                "customFields": [{"name": "Due", "value": LATE_UTC}],
+            })),
+        ),
+        ("GET", "/api/issues/DEMO-4/comments") => (
+            200,
+            j(json!([{"id": "4-3", "author": {"login": "a"}, "created": LATE_UTC, "text": "hi"}])),
+        ),
         ("GET", "/api/issues/DEMO-1/attachments") => (
             200,
             j(json!([
@@ -88,6 +104,11 @@ fn route(method: &str, path: &str, body: &Value) -> (u16, String) {
         ("POST", "/api/issues") => (200, j(json!({"idReadable": "DEMO-9"}))),
         ("POST", "/api/commands") => (200, j(json!({}))),
         ("POST", "/api/issues/DEMO-1/comments") => (200, j(json!({"id": "4-7"}))),
+        ("POST", "/api/issues/DEMO-1/comments/4-7") => (200, j(json!({"id": "4-7"}))),
+        ("POST", "/api/issues/DEMO-1") => (200, j(json!({"idReadable": "DEMO-1"}))),
+        ("POST", "/api/admin/projects/0-7") => {
+            (200, j(json!({"shortName": "DEMO", "name": "Demo"})))
+        }
         _ => (404, j(json!({"error": "Not Found"}))),
     }
 }
@@ -231,6 +252,26 @@ fn json_output_keeps_the_raw_text() {
 }
 
 #[test]
+fn dates_are_days_of_the_local_zone() {
+    let m = mock();
+    let show = &["read", "issue", "show", "DEMO-4", "-c"];
+    for (tz, day) in [("JST-9", "2026-12-25"), ("UTC0", "2026-12-24")] {
+        let o = yt_env(&m, show, &[("TZ", tz)]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        let out = stdout(&o);
+        assert!(out.contains(&format!("created:{day}")), "{tz}: {out}");
+        assert!(out.contains(&format!("updated:{day}")), "{tz}: {out}");
+        assert!(out.contains(&format!("[{day} a]")), "{tz}: {out}");
+        assert!(out.contains("Due:2026-12-24"), "{tz}: {out}");
+    }
+
+    let json = &["read", "--json", "issue", "show", "DEMO-4"];
+    let o = yt_env(&m, json, &[("TZ", "JST-9")]);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["created"], LATE_UTC);
+}
+
+#[test]
 fn attachments_download_never_overwrites() {
     let m = mock();
     let dir = scratch("attachments");
@@ -360,6 +401,87 @@ fn comment_prints_the_new_comment_id() {
         .find(|(meth, p, _)| meth == "POST" && p == "/api/issues/DEMO-1/comments")
         .unwrap();
     assert_eq!(body["text"], "- fixed\n- tested");
+}
+
+fn yt_stdin(m: &Mock, args: &[&str], stdin: &str) -> Output {
+    let home = std::env::temp_dir().join("yt-review-test-home");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_yt"))
+        .arg("--agent")
+        .args(args)
+        .env("YOUTRACK_URL", &m.url)
+        .env("YOUTRACK_API_TOKEN", "t")
+        .env("YT_NO_UPDATE_CHECK", "1")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn yt");
+    // A command that never reads stdin may have closed it already.
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+fn posts(m: &Mock) -> Vec<Value> {
+    m.log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(method, _, _)| method == "POST")
+        .map(|(_, _, b)| b.clone())
+        .collect()
+}
+
+#[test]
+fn dash_reads_stdin_for_every_text_and_refuses_an_empty_one() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["issue", "new", "DEMO", "-"], "summary"),
+        (&["issue", "new", "DEMO", "x", "-d", "-"], "description"),
+        (&["issue", "edit", "DEMO-1", "-s", "-"], "summary"),
+        (&["issue", "edit", "DEMO-1", "-d", "-"], "description"),
+        (&["issue", "comment", "DEMO-1", "-"], "text"),
+        (&["issue", "comment", "DEMO-1"], "text"),
+        (&["issue", "comment-edit", "DEMO-1", "4-7", "-"], "text"),
+        (&["issue", "comment-edit", "DEMO-1", "4-7"], "text"),
+        (
+            &["issue", "cmd", "State Done", "DEMO-1", "-m", "-"],
+            "comment",
+        ),
+        (
+            &["project", "edit", "DEMO", "--description", "-"],
+            "description",
+        ),
+    ];
+    for (args, key) in cases {
+        let args = [&["write"][..], *args].concat();
+
+        let m = mock();
+        let o = yt_stdin(&m, &args, "hello\n");
+        assert!(o.status.success(), "{args:?}: {}", stderr(&o));
+        let sent = posts(&m);
+        assert_eq!(sent.len(), 1, "{args:?}: {sent:?}");
+        assert_eq!(sent[0][*key], "hello", "{args:?}");
+
+        let m = mock();
+        let o = yt_stdin(&m, &args, " \n");
+        assert!(!o.status.success(), "{args:?}");
+        assert!(stderr(&o).contains("no text on stdin"), "{}", stderr(&o));
+        assert!(posts(&m).is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn an_empty_argument_still_clears_a_description() {
+    for args in [
+        &["write", "issue", "edit", "DEMO-1", "-d", ""][..],
+        &["write", "project", "edit", "DEMO", "--description", ""][..],
+    ] {
+        let m = mock();
+        let o = yt(&m, args);
+        assert!(o.status.success(), "{}", stderr(&o));
+        assert_eq!(posts(&m), [json!({"description": ""})]);
+    }
 }
 
 fn auth(home: &std::path::Path, args: &[&str], stdin: &str) -> Output {

@@ -253,7 +253,7 @@ enum WriteIssueCmd {
     New {
         /// Project short name or name, e.g. DEMO
         project: String,
-        /// Issue summary (title)
+        /// Issue summary (title; "-" reads stdin)
         #[arg(allow_hyphen_values = true)]
         summary: String,
         /// Description ("-" reads stdin)
@@ -267,10 +267,10 @@ enum WriteIssueCmd {
     Edit {
         /// Issue id, e.g. DEMO-1
         id: String,
-        /// New summary
+        /// New summary ("-" reads stdin)
         #[arg(short, long, allow_hyphen_values = true)]
         summary: Option<String>,
-        /// New description ("-" reads stdin)
+        /// New description ("-" reads stdin, "" clears it)
         #[arg(short, long, allow_hyphen_values = true)]
         desc: Option<String>,
     },
@@ -285,11 +285,11 @@ enum WriteIssueCmd {
         #[arg(short = 'c', long = "comment")]
         comment: Option<String>,
     },
-    /// Add a comment (text arg, or stdin if omitted)
+    /// Add a comment (text arg, or stdin if omitted or "-")
     Comment {
         /// Issue id, e.g. DEMO-1
         id: String,
-        /// Comment text (reads stdin when omitted)
+        /// Comment text (reads stdin when omitted or "-")
         #[arg(allow_hyphen_values = true)]
         text: Option<String>,
         /// Make the comment visible to everyone
@@ -302,13 +302,13 @@ enum WriteIssueCmd {
         #[arg(long)]
         user: Vec<String>,
     },
-    /// Replace an existing comment's text (text arg, or stdin if omitted)
+    /// Replace an existing comment's text (text arg, or stdin if omitted or "-")
     CommentEdit {
         /// Issue id, e.g. DEMO-1
         issue: String,
         /// Comment id as printed in parentheses by `yt read issue comments` (e.g. 4-123)
         comment_id: String,
-        /// New comment text (reads stdin when omitted)
+        /// New comment text (reads stdin when omitted or "-")
         #[arg(allow_hyphen_values = true)]
         text: Option<String>,
     },
@@ -365,7 +365,7 @@ enum WriteIssueCmd {
         /// Issue ids, readable (DEMO-1) or internal (2-123)
         #[arg(required = true)]
         ids: Vec<String>,
-        /// Comment to add alongside the command
+        /// Comment to add alongside the command ("-" reads stdin)
         #[arg(short = 'm', long, allow_hyphen_values = true)]
         comment: Option<String>,
     },
@@ -402,7 +402,7 @@ enum WriteProjectCmd {
         /// New full name
         #[arg(long, group = "change")]
         name: Option<String>,
-        /// New description
+        /// New description ("-" reads stdin, "" clears it)
         #[arg(long, group = "change")]
         description: Option<String>,
         /// New leader login
@@ -1189,7 +1189,7 @@ fn read(res: Result<HttpResponse, ureq::Error>) -> Result<Value> {
     })
 }
 
-/// Epoch millis -> YYYY-MM-DD (civil-from-days, Hinnant).
+/// Epoch millis -> YYYY-MM-DD in UTC (civil-from-days, Hinnant).
 fn date(v: &Value) -> String {
     let Some(ms) = v.as_i64() else {
         return "-".into();
@@ -1204,6 +1204,27 @@ fn date(v: &Value) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Epoch millis of an instant -> YYYY-MM-DD in the machine's time zone.
+fn local_date(v: &Value) -> String {
+    #[cfg(unix)]
+    if let Some(ms) = v.as_i64() {
+        let secs = ms.div_euclid(1000);
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // SAFETY: both pointers are valid for the duration of the call.
+        if !unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()) }.is_null() {
+            // SAFETY: localtime_r succeeded, so it filled `tm`.
+            let tm = unsafe { tm.assume_init() };
+            return format!(
+                "{:04}-{:02}-{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday
+            );
+        }
+    }
+    date(v)
 }
 
 /// Render a custom field value compactly; None when empty.
@@ -1224,7 +1245,7 @@ fn cf_value(v: &Value) -> Option<String> {
             .or(o.get("text"))
             .and_then(Value::as_str)
             .map(String::from),
-        // date custom fields come back as epoch millis
+        // date custom fields come back as epoch millis of a UTC day
         Value::Number(n) if n.as_i64().is_some_and(|x| x > 100_000_000_000) => Some(date(v)),
         other => Some(other.to_string()),
     }
@@ -1465,8 +1486,8 @@ fn meta_pairs(i: &Value) -> Vec<(String, String)> {
             }
         })
         .collect();
-    pairs.push(("created".into(), date(&i["created"])));
-    pairs.push(("updated".into(), date(&i["updated"])));
+    pairs.push(("created".into(), local_date(&i["created"])));
+    pairs.push(("updated".into(), local_date(&i["updated"])));
     if let Some(r) = i["reporter"]["login"].as_str() {
         pairs.push(("by".into(), r.into()));
     }
@@ -1637,6 +1658,19 @@ fn stdin_text() -> Result<String> {
     let mut s = String::new();
     std::io::stdin().read_to_string(&mut s)?;
     Ok(s.trim_end().to_string())
+}
+
+/// A text argument, read from stdin when it is "-". Nothing on stdin is an error:
+/// a failed pipe must not blank a text.
+fn text_arg(arg: String) -> Result<String> {
+    if arg != "-" {
+        return Ok(arg);
+    }
+    let text = stdin_text()?;
+    if text.is_empty() {
+        bail!("no text on stdin; nothing was written");
+    }
+    Ok(text)
 }
 
 fn resolve_project(c: &Client, key: &str) -> Result<(String, String)> {
@@ -2146,7 +2180,7 @@ fn print_comments(c: &Client, id: &str) -> Result<()> {
     for cm in &list {
         anstream::println!(
             "{ks}[{} {ks:#}{ws}{}{ws:#}{ks}] ({}){}{ks:#} {}",
-            date(&cm["created"]),
+            local_date(&cm["created"]),
             cm["author"]["login"].as_str().unwrap_or("?"),
             cm["id"].as_str().unwrap_or("?"),
             visibility_marker(&cm["visibility"]),
@@ -2750,10 +2784,8 @@ fn run() -> Result<()> {
                 },
         } => {
             let (pid, short) = resolve_project(&c, &project)?;
-            let desc = match desc.as_deref() {
-                Some("-") => Some(stdin_text()?),
-                d => d.map(String::from),
-            };
+            let summary = text_arg(summary)?;
+            let desc = desc.map(text_arg).transpose()?;
             let mut body = json!({"project": {"id": pid}, "summary": summary});
             if let Some(d) = desc {
                 body["description"] = json!(d);
@@ -2801,10 +2833,8 @@ fn run() -> Result<()> {
                     cmd: WriteIssueCmd::Edit { id, summary, desc },
                 },
         } => {
-            let desc = match desc.as_deref() {
-                Some("-") => Some(stdin_text()?),
-                d => d.map(String::from),
-            };
+            let summary = summary.map(text_arg).transpose()?;
+            let desc = desc.map(text_arg).transpose()?;
             if summary.is_none() && desc.is_none() {
                 bail!("nothing to edit: pass --summary and/or --desc");
             }
@@ -2835,10 +2865,7 @@ fn run() -> Result<()> {
                         },
                 },
         } => {
-            let text = match text {
-                Some(t) => t,
-                None => stdin_text()?,
-            };
+            let text = text_arg(text.unwrap_or_else(|| "-".into()))?;
             if text.is_empty() {
                 bail!("empty comment");
             }
@@ -2864,10 +2891,7 @@ fn run() -> Result<()> {
                         },
                 },
         } => {
-            let text = match text {
-                Some(t) => t,
-                None => stdin_text()?,
-            };
+            let text = text_arg(text.unwrap_or_else(|| "-".into()))?;
             if text.is_empty() {
                 bail!("empty comment");
             }
@@ -3108,6 +3132,7 @@ fn run() -> Result<()> {
                         },
                 },
         } => {
+            let comment = comment.map(text_arg).transpose()?;
             let mut body = json!({"query": command, "issues": ids.iter().map(|i| issue_ref(i)).collect::<Vec<_>>()});
             if let Some(m) = comment {
                 body["comment"] = json!(m);
@@ -3193,6 +3218,7 @@ fn run() -> Result<()> {
                 },
         } => {
             let (pid, _) = resolve_project(&c, &project)?;
+            let description = description.map(text_arg).transpose()?;
             let leader_id = leader.as_deref().map(|l| resolve_user(&c, l)).transpose()?;
             let body = project_edit_body(
                 name.as_deref(),
