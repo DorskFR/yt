@@ -1,4 +1,0 @@
-#!/bin/sh
-# Checked at every push, also of a passed tree: the advisories change while the tree does not.
-if command -v audit-locks >/dev/null; then audit-locks </dev/null || exit 1; fi
-exec $(command -v gate-once && echo --pushed --) .githooks/gate

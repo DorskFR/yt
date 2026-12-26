@@ -1,0 +1,3 @@
+commit = ["rust-format"]
+push = ["holes"]
+gate = ["cargo clippy --all-targets -- -D warnings", "cargo test"]
